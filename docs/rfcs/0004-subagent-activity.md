@@ -1,6 +1,7 @@
 # RFC 0004 — Subagent activity: nesting in-conversation Task subagents under their parent
 
-- Status: 🌱 Draft   <!-- 🌱 Draft · 🔎 In review · ✅ Accepted · 🚚 Shipped · ⚰️ Superseded -->
+- Status: ✅ Accepted — built and green on `feat/subagent-workflow-activity`, not
+  merged, so not 🚚 yet.   <!-- 🌱 Draft · 🔎 In review · ✅ Accepted · 🚚 Shipped · ⚰️ Superseded -->
 - Type: feature
 - Author: [@grippado](https://github.com/grippado)
 
@@ -56,10 +57,11 @@ Per-subagent fields aitop can surface. Every `—` is a promise.
 |---|---|---|---|
 | Parent session | ✅ | `projects/<cwd>/<parentSessionId>/subagents/` dir name (+ each line's `sessionId`) | Unambiguous; no matching heuristic. |
 | Model | ✅ | subagent `agent-<id>.jsonl` assistant-turn `message.model` | e.g. `claude-sonnet-5`; reuse `friendlyModelName`. |
-| Tokens (in/out) | ✅ | subagent file `message.usage` | Same `transcriptUsage` parse the adapter already does. |
-| Type + description (Title) | ✅ | the parent transcript's Agent/Task invocation block | Present (verified: `context-keeper` / "Persist session context to vault" appear in the parent transcript), but the block is **not** named `Task` for background agents — the exact block shape must be pinned by the scout before this is promoted from `—`. |
+| Tokens (in/out) | ✅ | subagent file `message.usage` | Same `transcriptUsage` parse the adapter already does. ⚠️ **Amended by RFC 0005:** what that parse yields is the LATEST block — a context *window* in, a *last turn's* output out. Neither is a total and neither may be summed across agents. The cumulative figures (`BurnIn`/`BurnOut`) are a separate, later addition. |
+| Type + description (Title) | ✅ | ~~the parent transcript's Agent/Task invocation block~~ → **`agent-<id>.meta.json`**, the sidecar next to the transcript | **Resolved** (see Open questions): `{"agentType":"Explore","description":"Explore admin app","toolUseId":…,"spawnDepth":1}`. No block has to be hunted in the parent at all. A missing sidecar renders `—`; the type is never inferred from the transcript's contents. |
 | cwd / branch | ✅ | subagent file first line (`cwd`, `gitBranch`) | |
-| Running vs done | ✅ / — | derived: subagent file `mtime` freshness + whether the parent has recorded the subagent's result yet | A **derived** state, not a raw field — must be honest (see Open questions); if it can't be determined, render neither running nor done, just the static row. |
+| Effort | ✅ | assistant-turn `effort` on the subagent's own transcript | Not in the original table; it was simply there once the existing parser was pointed at the file. |
+| Running vs done | ✅ / — | a workflow's `journal.jsonl`, **plus** the harness's own interruption turn at the end of an agent's transcript | **Resolved, and narrower than proposed.** `mtime` freshness was rejected outright. A subagent outside a workflow keeps `State == ""` unless its own transcript ends in the interruption turn — the UI then renders neither badge. ⚠️ This row said "`journal.jsonl` **and nothing else**" until RFC 0005's second pass: the journal has **no terminal marker**, so it cannot by itself distinguish a running agent from an abandoned one, and a second written source was needed. See RFC 0005 for the reconciliation order and the liveness gate. |
 | Cost ($) | — | — | No per-subagent cost source; billing is session/tool-wide. Stays `—`. |
 
 ## 🗄️ Storage & mechanism
@@ -77,6 +79,13 @@ Proposed `domain` shape (JSON-pure, invariant 6): `SessionInfo` gains
 TokensIn, TokensOut, Active }`. A session with no subagents has an empty slice
 (renders nothing). Kept on `SessionInfo` (not a top-level list) because a
 subagent is only meaningful relative to its parent.
+
+*As built*, one field changed shape: `Active bool` became `State string` with
+exactly three legal values (`SubagentRunning`, `SubagentDone`, and `""` meaning
+"no source on disk said either way"). A `bool` has no way to express the third,
+and the third is the common case — most subagents have no journal. `Effort`,
+`CWD`, `Branch` and `LastAction` were added because the existing transcript
+parser already produced them for free.
 
 ## 🔐 Credential surface
 
@@ -104,22 +113,54 @@ subtree, and is scoped to the id-derived `<sessionId>/subagents/` path — no
 
 ## ❓ Open questions
 
-- **Exact parent block for Type/description.** The subagent type + description
-  are in the parent transcript but not under a `Task`-named tool_use for
-  background agents. The scout must pin the exact block shape before Title is
-  promoted from `—`. If it proves unrecoverable, fall back to a generic label
-  (`subagent`) rather than guessing.
-- **Running-vs-done honesty.** How to derive "active" without fabricating: file
-  `mtime` within N seconds, or the parent transcript lacking the result line
-  yet? A stale-but-unfinished agent must not read as "running." When unsure,
-  show no state.
-- **UI density.** How many subagents to show inline before collapsing (a session
-  can fan out to 8+, as this very session did)? A `+N more` summary line?
-- **Interaction with 0003 nesting.** A card can be both a spawned `bg` child
-  (0003, indented under its process-parent) *and* have its own subagents (0004,
-  sub-rows). The list-view indent rules must compose without ambiguity.
-- **Grid view.** Same open question as 0003: likely a compact `◇N` count badge
-  rather than full sub-rows.
+All five are now closed. They are kept, with their answers, because the two
+that mattered were closed by *finding a file*, not by choosing a heuristic —
+and that is the reusable lesson.
+
+- **~~Exact parent block for Type/description.~~ Resolved: there is no parent
+  block.** The question presupposed the data was in the parent transcript
+  because the old `ADAPTER.md` said sidechains lived there. It doesn't: the
+  harness writes `agent-<id>.meta.json` next to each `agent-<id>.jsonl`, with
+  `agentType` and `description` as plain keys. The generic-`subagent` fallback
+  the RFC was ready to accept was never needed. Verified on `2.1.220`.
+- **~~Running-vs-done honesty.~~ Resolved: `journal.jsonl`, or silence.** Both
+  proposed derivations (mtime freshness, parent-transcript result line) were
+  rejected — the first is a guess about a process, the second doesn't exist.
+  A workflow's `journal.jsonl` records `{"type":"started"|"result","agentId":…}`,
+  so `started` with no `result` **is** the running state, deterministically, with
+  no clock involved. Two refinements the implementation added: the records are
+  read last-write-wins in both directions (a restarted agent goes back to
+  running instead of being stuck `done`), and `running` additionally requires the
+  owning session's process to be alive, because a SIGKILLed workflow leaves
+  `started` on disk forever. When that gate fails the state degrades to `""`,
+  never to `done` — an invented ending is still an invention. Outside a workflow
+  there is no journal, which is why `State` is a string rather than the
+  `bool Active` first sketched: a bool collapses "not running" and "we don't
+  know" into the same `false`.
+  **Amended by RFC 0005's second pass:** "the journal, or silence" was still one
+  source short. The journal has no terminal record at all (a finished workflow
+  was measured with 11 `started` against 10 `result`s), so silence there is not
+  evidence of anything, and the liveness gate was the only thing keeping a dead
+  agent from claiming `running` — for as long as the owning process happened to
+  survive. The harness does write the interruption down, in the agent's own
+  transcript, which earned a **fourth** legal value: `SubagentInterrupted`. Four
+  values now: `running`, `done`, `interrupted`, `""`.
+- **~~UI density.~~ Resolved: inline with an explicit overflow count.** Three
+  subagent rows inline, eight on the selected card; two workflows; four agents
+  per workflow, and only on the selected card. The remainder collapses into
+  `◇ +N more subagents` / `↳ +N more agents` / `⧉ +N more workflows` — a count,
+  never a silent truncation. Card height became variable
+  (`cards.CardHeightOf(c, selected)`), derived from the *same* function the
+  renderer uses so scroll math can't drift; the fixed-height alternative would
+  have spent 4-8 blank lines on the majority of cards that delegate nothing.
+- **~~Interaction with 0003 nesting.~~ Resolved: they compose because they are
+  different axes.** 0003 nests *cards* (a card is a process); 0004 adds
+  *sub-rows inside* a card (a subagent is not a process and never becomes a
+  card). A card can be indented under its parent and still carry its own
+  sub-rows, with no ambiguity about which is which. RFC 0005 adds the one real
+  interaction: a second, stronger source for the *same* `ParentPID` edge.
+- **~~Grid view.~~ Resolved as predicted:** a compact `◇3 ⧉1` badge beside the
+  kind badge in the header, no sub-rows, so grid stays uniform-height.
 
 ## 🚚 Rollout
 
@@ -141,9 +182,18 @@ subtree, and is scoped to the id-derived `<sessionId>/subagents/` path — no
    `ADAPTER.md`.
 8. Verify: `go build ./... && go vet ./... && CGO_ENABLED=1 go test -race ./...`.
 
+Step 1 is done: the `ADAPTER.md` note now keeps the still-true structural point
+and records the corrected claim as a dated lesson rather than deleting it.
+
 This refines, and partially supersedes, the "in-process subagents can never be
 observed" framing in [RFC 0003](./0003-session-lineage-spawned-by.md): they can't
 be *cards*, but they can be *nested activity*.
+
+Implementing this turned up a whole layer the RFC hadn't seen — multi-agent
+*workflows*, the session-file fields the adapter was parsing away, and the
+file-backed job link between a parked card and its background twin. That is
+[RFC 0005](./0005-workflow-activity-and-file-backed-lineage.md); this RFC stays
+scoped to the single-subagent layer it actually described.
 
 ---
 
