@@ -1,8 +1,8 @@
 <!--
-  📜 aitop RFC 0004 — the browser view (`aitop serve`)
+  📜 aitop RFC 0006 — the browser view (`aitop serve`)
 -->
 
-# RFC 0004 — `aitop serve`: a browser view over the same honest Snapshot
+# RFC 0006 — `aitop serve`: a browser view over the same honest Snapshot
 
 - Status: 🚚 Shipped
 - Type: feature

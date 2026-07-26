@@ -64,7 +64,7 @@ func main() {
 	if *serve {
 		// The browser view reuses the exact same PullFunc the TUI does — it
 		// is a read-only consumer of the same Snapshot, never a second data
-		// path. See internal/webserver and docs/rfcs/0004-aitop-web-view.md.
+		// path. See internal/webserver and docs/rfcs/0006-aitop-web-view.md.
 		fmt.Fprintf(os.Stderr, "aitop: serving read-only dashboard at http://%s\n", *addr)
 		if err := webserver.Run(webserver.PullFunc(pull), *refresh, *addr); err != nil {
 			fmt.Fprintln(os.Stderr, "aitop:", err)

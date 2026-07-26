@@ -53,7 +53,7 @@ hands you the right `/aitop-enhance` command when a card shows a fillable `—`
 (you run it in Claude Code — aitop never executes anything; it stays read-only).
 It serves over stdlib `net/http` with the SPA embedded in the binary (no CDN, no
 build step), binds `127.0.0.1` by default, and the TUI and web view are kept in
-lockstep by design — see [RFC 0004](./docs/rfcs/0004-aitop-web-view.md).
+lockstep by design — see [RFC 0006](./docs/rfcs/0006-aitop-web-view.md).
 
 ### Keybindings
 

@@ -1,7 +1,7 @@
 // Package webserver serves aitop's read-only browser view: the same
 // domain.Snapshot the TUI renders, exposed over HTTP as JSON plus a
 // Server-Sent Events stream, with a self-contained SPA (embedded via
-// go:embed) on top. See docs/rfcs/0004-aitop-web-view.md.
+// go:embed) on top. See docs/rfcs/0006-aitop-web-view.md.
 //
 // Invariants this package upholds (they are the whole point):
 //   - Read-only. Only GET routes; nothing mutates tool state. Default bind is
