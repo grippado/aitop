@@ -82,6 +82,18 @@ const Dash = "—"
 // TruncateRight keeps the tail of s, prefixing "…" when it had to cut —
 // used wherever the most specific part of a string (a path's deepest
 // folder, the end of a sentence) matters more than its start.
+//
+// The budget is in COLUMNS, not runes, and that distinction is the whole
+// reason this function is written the way it is. It used to test the width
+// (lipgloss.Width) but cut by rune index, which for any double-width rune
+// (emoji, CJK) returned a string WIDER than max — and in the degenerate case
+// ("keep" past the rune count) returned "…" plus the entire input, wider than
+// the input itself. Every caller renders the result into a fixed .Width() box,
+// so an over-wide return does not look wrong, it WRAPS: the card silently
+// grows a line that CardHeightOf never counted, and the card geometry that
+// scrollOffset/maxCardScroll are derived from stops being true. Hence the
+// invariant pinned by TestTruncateRight_NeverExceedsItsColumnBudget:
+// Width(TruncateRight(s, max)) <= max, for every s.
 func TruncateRight(s string, max int) string {
 	if max < 1 {
 		return ""
@@ -89,15 +101,52 @@ func TruncateRight(s string, max int) string {
 	if lipgloss.Width(s) <= max {
 		return s
 	}
-	if max <= 1 {
+	if max == 1 {
 		return "…"
 	}
+	// "…" is itself one column wide; the rest is the tail's budget.
+	budget := max - 1
 	runes := []rune(s)
-	keep := max - 1
-	if keep > len(runes) {
-		keep = len(runes)
+	i, width := len(runes), 0
+	for i > 0 {
+		w := lipgloss.Width(string(runes[i-1]))
+		if width+w > budget {
+			break
+		}
+		width += w
+		i--
 	}
-	return "…" + string(runes[len(runes)-keep:])
+	return "…" + string(runes[i:])
+}
+
+// Truncate keeps the HEAD of s, appending "…" when it had to cut. It is
+// TruncateRight's mirror, for the lines whose meaning is carried by their
+// LEFT end: a labelled row ("fases: Mapa · Design · Plano") head-truncated
+// loses the label and degrades into a bare list of proper nouns that reads
+// like something else entirely. Same column-accurate budgeting, same
+// invariant: the result never exceeds max columns.
+func Truncate(s string, max int) string {
+	if max < 1 {
+		return ""
+	}
+	if lipgloss.Width(s) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	budget := max - 1
+	runes := []rune(s)
+	i, width := 0, 0
+	for i < len(runes) {
+		w := lipgloss.Width(string(runes[i]))
+		if width+w > budget {
+			break
+		}
+		width += w
+		i++
+	}
+	return string(runes[:i]) + "…"
 }
 
 // Wrap greedily word-wraps text into at most maxLines lines, each at most
