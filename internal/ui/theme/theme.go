@@ -6,7 +6,13 @@
 // CONTRIBUTING.md.
 package theme
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"strconv"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
+)
 
 // Theme groups every semantic color aitop's panes draw with.
 type Theme struct {
@@ -38,6 +44,22 @@ type Theme struct {
 	ToolCursorAgent lipgloss.Color
 	ToolOpencode    lipgloss.Color
 	ToolUnknown     lipgloss.Color
+
+	// ActivityRampTrue / ActivityRampANSI are the two forms of the animated
+	// border gradient a card lights up with while it has live delegated work
+	// (see ActivityGradient for which one is used when, and the cards pane
+	// for what "live" is allowed to mean). Both are CYCLIC: walking off the
+	// end wraps back to the start with no visible seam, which is what lets
+	// an animation offset them forever.
+	//
+	// Two lists rather than one because a 24-bit ramp is not something a
+	// 256-color terminal can approximate on its own terms: lipgloss would
+	// quantize every hex stop to the nearest xterm index and a 24-step
+	// purple fade would collapse into a near-constant run of the same two
+	// indices — motion the user can't see. The ANSI form is therefore hand
+	// picked to be a few *visibly distinct* tones instead.
+	ActivityRampTrue []lipgloss.Color
+	ActivityRampANSI []lipgloss.Color
 }
 
 // BtopClassic mirrors real btop's default palette (green/yellow/red gauge
@@ -64,6 +86,91 @@ var BtopClassic = Theme{
 	ToolCursorAgent: lipgloss.Color("213"), // pink — distinct from Cursor's light purple
 	ToolOpencode:    lipgloss.Color("220"), // gold
 	ToolUnknown:     lipgloss.Color("245"), // same as Muted
+
+	ActivityRampTrue: rampFromAnchors([]string{"#7c5cff", "#a855f7", "#e879f9", "#c084fc"}, 24),
+	// The 256-color stand-in: four xterm purples that read as distinct
+	// cells at a glance, walked out and back (a ping-pong) so the cycle
+	// closes smoothly instead of snapping from the lightest tone to the
+	// darkest one every lap.
+	ActivityRampANSI: []lipgloss.Color{
+		lipgloss.Color("135"), lipgloss.Color("141"), lipgloss.Color("177"),
+		lipgloss.Color("183"), lipgloss.Color("177"), lipgloss.Color("141"),
+	},
+}
+
+// ActivityGradient returns the ramp to animate a card's border with, chosen
+// from the color profile lipgloss actually detected for this terminal — never
+// guessed from $TERM by hand. Truecolor terminals get the smooth 24-bit fade;
+// everything below that (ANSI256, ANSI16, and the Ascii profile tests run
+// under) gets the discrete xterm ramp, whose steps survive quantization.
+//
+// The returned slice is the theme's own backing array — callers read it, they
+// must not write to it.
+func (t Theme) ActivityGradient() []lipgloss.Color {
+	if lipgloss.ColorProfile() == termenv.TrueColor && len(t.ActivityRampTrue) > 0 {
+		return t.ActivityRampTrue
+	}
+	return t.ActivityRampANSI
+}
+
+// rampFromAnchors expands anchor stops (hex, "#rrggbb") into steps evenly
+// spaced 24-bit colors by linear RGB interpolation, treating the anchor list
+// as a closed loop: the segment after the last anchor runs back into the
+// first. That cyclic property is the point — an animated offset walks the
+// result indefinitely and the wrap is invisible.
+//
+// Called once, at package init, so the per-frame renderer only ever indexes
+// into a finished slice.
+func rampFromAnchors(anchors []string, steps int) []lipgloss.Color {
+	if len(anchors) == 0 || steps <= 0 {
+		return nil
+	}
+	out := make([]lipgloss.Color, 0, steps)
+	for i := 0; i < steps; i++ {
+		// Position along the closed loop, in "anchor units".
+		pos := float64(i) * float64(len(anchors)) / float64(steps)
+		a := int(pos)
+		frac := pos - float64(a)
+		r1, g1, b1 := parseHex(anchors[a%len(anchors)])
+		r2, g2, b2 := parseHex(anchors[(a+1)%len(anchors)])
+		out = append(out, lipgloss.Color(hex(
+			lerp(r1, r2, frac), lerp(g1, g2, frac), lerp(b1, b2, frac))))
+	}
+	return out
+}
+
+func lerp(a, b int, f float64) int { return a + int(f*float64(b-a)+0.5) }
+
+// parseHex reads "#rrggbb". A malformed anchor yields black rather than a
+// panic — a theme typo should dim the effect, not take the dashboard down.
+func parseHex(s string) (r, g, b int) {
+	s = strings.TrimPrefix(s, "#")
+	if len(s) != 6 {
+		return 0, 0, 0
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, 0, 0
+	}
+	return int(v>>16) & 0xff, int(v>>8) & 0xff, int(v) & 0xff
+}
+
+func hex(r, g, b int) string {
+	return "#" + twoHex(r) + twoHex(g) + twoHex(b)
+}
+
+func twoHex(v int) string {
+	if v < 0 {
+		v = 0
+	}
+	if v > 255 {
+		v = 255
+	}
+	s := strconv.FormatInt(int64(v), 16)
+	if len(s) == 1 {
+		return "0" + s
+	}
+	return s
 }
 
 // Default returns aitop's default (and, in v1, only) theme.

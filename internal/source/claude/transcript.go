@@ -100,16 +100,27 @@ func contextWindowForModel(model string) int64 {
 	return 1_000_000
 }
 
+// projectsScanEveryNMisses is how often resolvePath's projects/-listing
+// fallback may be retried for a session it has already failed to place. At the
+// adapter's 2s tick that is roughly once a minute.
+const projectsScanEveryNMisses = 30
+
 // contentBlock mirrors one entry of message.content[] — confirmed shape
 // on this machine's real transcripts: {"type":"tool_use","name":"Bash",
 // "input":{"command":"..."}} or {"type":"text","text":"..."}. Same
 // fields mutirao's stream-fmt.jq reads (input.file_path // .command //
 // .pattern // .description // .path).
 type contentBlock struct {
-	Type  string `json:"type"`
-	Text  string `json:"text"`
-	Name  string `json:"name"`
-	Input struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Name string `json:"name"`
+	// synthesized is set (never by JSON, the field is unexported) when this
+	// block was manufactured by contentBlocks.UnmarshalJSON out of a
+	// STRING content, i.e. it is not a block the harness actually wrote.
+	// Readers that match on an exact harness-written marker must refuse a
+	// synthesized block — see isInterruptTurn.
+	synthesized bool
+	Input       struct {
 		FilePath    string `json:"file_path"`
 		Command     string `json:"command"`
 		Pattern     string `json:"pattern"`
@@ -118,12 +129,44 @@ type contentBlock struct {
 	} `json:"input"`
 }
 
+// contentBlocks is message.content[], which the harness writes in TWO shapes:
+// an array of blocks (every assistant turn, and every user turn carrying a
+// tool_result) and a bare STRING (a user turn typed as plain text — verified
+// on this machine: one such line in every workflow agent transcript, the
+// agent's own opening prompt).
+//
+// Decoding it as []contentBlock alone made encoding/json fail the WHOLE line,
+// so those turns were silently dropped. That is not a cosmetic loss: any rule
+// phrased over "the last line of the transcript" (the interruption marker,
+// see isInterruptTurn) would be answered from a line that is not the last one.
+// So the string form is accepted and normalized into one text block, flagged
+// synthesized so an exact-marker match can still refuse it.
+type contentBlocks []contentBlock
+
+func (c *contentBlocks) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*c = contentBlocks{{Type: "text", Text: s, synthesized: true}}
+		return nil
+	}
+	var blocks []contentBlock
+	if err := json.Unmarshal(data, &blocks); err != nil {
+		return err
+	}
+	*c = blocks
+	return nil
+}
+
 type transcriptLine struct {
 	Type    string `json:"type"`    // top-level: "assistant", "user", "ai-title", "bridge-session", ...
 	AiTitle string `json:"aiTitle"` // populated only when Type == "ai-title"
 	Message struct {
-		Model   string         `json:"model"`
-		Content []contentBlock `json:"content"`
+		Model   string        `json:"model"`
+		Content contentBlocks `json:"content"`
 		Usage   struct {
 			InputTokens              int64 `json:"input_tokens"`
 			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
@@ -177,10 +220,49 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// clampText collapses whitespace/newlines (mirrors mutirao's
-// gsub("\\s+";" ")) and truncates to n runes with an ellipsis.
+// sanitizeText strips the control characters out of a string that came off
+// disk before it can reach a terminal.
+//
+// Why this is not paranoia: every display string this adapter produces is
+// content an agent wrote — a tool command it chose to run, a description it
+// generated, a workflow script's meta literal. An agent under prompt
+// injection can put a real ESC byte in any of them (the harness JSON-encodes
+// it as a JSON \u001b escape and encoding/json hands us the raw byte back),
+// and aitop draws that straight into the terminal of whoever is WATCHING:
+// ESC[2J clears their screen, ESC]0; retitles their window, OSC 8 plants a
+// link that lies about where it goes. strings.Fields does not help here —
+// ESC is not a space.
+//
+// So: C0 (except the whitespace that clampText is about to collapse anyway),
+// DEL, and the C1 range U+0080-U+009F are dropped outright. Nothing is
+// escaped or substituted — a control byte is not information aitop has any
+// reason to render, and dropping it cannot change the meaning of the text
+// around it.
+func sanitizeText(s string) string {
+	if strings.IndexFunc(s, isControlRune) < 0 {
+		return s // overwhelmingly the common case: nothing to do, no alloc
+	}
+	return strings.Map(func(r rune) rune {
+		if isControlRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isControlRune(r rune) bool {
+	switch r {
+	case '\t', '\n', '\r':
+		return false // collapsed to a space by clampText / strings.Fields
+	}
+	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
+}
+
+// clampText sanitizes (see sanitizeText), collapses whitespace/newlines
+// (mirrors mutirao's gsub("\\s+";" ")) and truncates to n runes with an
+// ellipsis.
 func clampText(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = strings.Join(strings.Fields(sanitizeText(s)), " ")
 	r := []rune(s)
 	if len(r) > n {
 		return string(r[:n]) + "…"
@@ -194,9 +276,18 @@ func clampText(s string, n int) string {
 // read each call, and a shrink/rotation resets the offset instead of
 // seeking into garbage.
 type transcriptTracker struct {
-	mu      sync.Mutex
-	paths   map[string]string // sessionID -> resolved transcript path, cached (doesn't move)
-	sizes   map[string]int64  // sessionID -> file size as of last read (detects shrink)
+	mu    sync.Mutex
+	paths map[string]string // sessionID -> resolved transcript path, cached (doesn't move)
+	// misses counts how many times resolvePath has failed for a session, so
+	// the projects/-listing fallback can be RATE-LIMITED rather than paid on
+	// every tick forever. A session whose transcript is nowhere to be found
+	// (measured on a real machine: one such session, 1 ReadDir + ~30 Stats,
+	// every single tick) otherwise costs more than everything this adapter
+	// does on purpose. Rate-limited and not cached-forever because the
+	// answer can legitimately appear later: a just-started session's
+	// transcript is written a moment after its session file.
+	misses  map[string]int
+	sizes   map[string]int64 // sessionID -> file size as of last read (detects shrink)
 	offsets map[string]int64
 	latest  map[string]transcriptUsage
 }
@@ -204,6 +295,7 @@ type transcriptTracker struct {
 func newTranscriptTracker() *transcriptTracker {
 	return &transcriptTracker{
 		paths:   map[string]string{},
+		misses:  map[string]int{},
 		sizes:   map[string]int64{},
 		offsets: map[string]int64{},
 		latest:  map[string]transcriptUsage{},
@@ -269,7 +361,7 @@ func (t *transcriptTracker) ingest(sessionID string, data []byte) {
 		}
 
 		if l.Type == "ai-title" && l.AiTitle != "" {
-			found.Title = l.AiTitle
+			found.Title = clampText(l.AiTitle, 200)
 			have = true
 		}
 
@@ -283,7 +375,12 @@ func (t *transcriptTracker) ingest(sessionID string, data []byte) {
 			have = true
 		}
 
-		if action := summarizeLastAction(l.Message.Content); action != "" {
+		// Deliberately not fed from "user" lines. Those carry either
+		// tool_result blocks (which summarizeLastAction already ignores) or,
+		// since contentBlocks learned to decode the string form, the user's
+		// own prompt — and LastAction is contracted to be what the AGENT is
+		// doing, not what the human typed.
+		if action := summarizeLastAction(l.Message.Content); action != "" && l.Type != "user" {
 			found.LastAction = action
 			have = true
 		}
@@ -304,12 +401,23 @@ func (t *transcriptTracker) ingest(sessionID string, data []byte) {
 // checks each project dir for <sessionID>.jsonl directly (no deeper
 // recursion). Resolved paths are cached — a transcript's location never
 // changes for the life of a session.
+//
+// sessionID comes off disk (sessions/<pid>.json), so it is checked with
+// safePathSegment before it is ever spliced into a path: filepath.Join
+// normalizes "..", and a sessionId of "../../.." would otherwise walk this
+// lookup out of projects/ and into the config root, where .credentials.json
+// lives. Same guard, same reason, as sessionSubtree in activity.go.
 func (t *transcriptTracker) resolvePath(configDir, cwd, sessionID string) string {
+	if !safePathSegment(sessionID) {
+		return ""
+	}
 	t.mu.Lock()
 	if p, ok := t.paths[sessionID]; ok {
 		t.mu.Unlock()
 		return p
 	}
+	misses := t.misses[sessionID]
+	t.misses[sessionID] = misses + 1
 	t.mu.Unlock()
 
 	projectsDir := filepath.Join(configDir, "projects")
@@ -319,9 +427,19 @@ func (t *transcriptTracker) resolvePath(configDir, cwd, sessionID string) string
 		if _, err := reader.Stat(guess); err == nil {
 			t.mu.Lock()
 			t.paths[sessionID] = guess
+			delete(t.misses, sessionID)
 			t.mu.Unlock()
 			return guess
 		}
+	}
+
+	// The fallback below is the expensive half (one ReadDir of projects/ plus
+	// a Stat per project dir). The direct guess above is retried every tick —
+	// it is one Stat — but this one is retried only every
+	// projectsScanEveryNMisses ticks, so a session with no transcript at all
+	// degrades to that same single Stat instead of scanning forever.
+	if misses%projectsScanEveryNMisses != 0 {
+		return ""
 	}
 
 	entries, err := reader.ReadDir(projectsDir)
@@ -336,6 +454,7 @@ func (t *transcriptTracker) resolvePath(configDir, cwd, sessionID string) string
 		if _, err := reader.Stat(candidate); err == nil {
 			t.mu.Lock()
 			t.paths[sessionID] = candidate
+			delete(t.misses, sessionID)
 			t.mu.Unlock()
 			return candidate
 		}

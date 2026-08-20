@@ -28,6 +28,15 @@
   --tool-opencode: #ffd700;     /* 220 gold */
   --tool-unknown: #8a8a8a;      /* 245 muted */
 
+  /* Live-workflow ramp — the same four anchors theme.go feeds
+     rampFromAnchors for the TUI's animated card border
+     (ActivityRampTrue), so "there is live work under this card right now"
+     is the same purple in both surfaces. */
+  --live-1: #7c5cff;
+  --live-2: #a855f7;
+  --live-3: #e879f9;
+  --live-4: #c084fc;
+
   --radius: 10px;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
 }
@@ -109,23 +118,29 @@ main { flex: 1; padding: 16px; }
 
 .card {
   --tool: var(--tool-unknown);
+  --depth: 0;
+  position: relative; /* the live ring below is an absolutely-placed overlay */
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-left: 4px solid var(--tool);
   border-radius: var(--radius);
   padding: 12px 14px;
   display: flex;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
   min-width: 0;
 }
+/* .card-zones holds the two reading zones; the activity block always spans the
+   whole card underneath them, in BOTH layouts. */
+.card-zones { display: flex; gap: 8px; min-width: 0; }
 .card-main, .card-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
 /* GRID: main over side, one narrow column. */
-.board--grid .card { flex-direction: column; }
+.board--grid .card-zones { flex-direction: column; }
 
 /* LIST: main (what) fills the width, side (how much) is a fixed rail on the
    right — so the last action gets the whole page width and reads in full. */
-.board--list .card { flex-direction: row; align-items: stretch; gap: 20px; }
+.board--list .card-zones { flex-direction: row; align-items: stretch; gap: 20px; }
 .board--list .card-main { flex: 1; }
 .board--list .card-side {
   width: 320px; flex-shrink: 0;
@@ -133,13 +148,26 @@ main { flex: 1; padding: 16px; }
   justify-content: center;
 }
 
+/* Nesting comes from the server (Card.depth, set by NestByParent) — the client
+   never computes it and never reorders cards to derive it. */
 .card--child { border-left-style: dashed; }
-.board--list .card--child { margin-left: 26px; }
+.board--list .card--child { margin-left: calc(var(--depth) * 26px); }
 
-.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.card-title { font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The header is the disclosure control: a real <button>, reset to look like the
+   header line it replaces, so click / Enter / Space / focus ring / aria-expanded
+   all come for free. */
+.card-head {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  width: 100%; padding: 0; margin: 0;
+  background: none; border: 0; border-radius: 4px;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.card-head:focus-visible { outline: 1px solid var(--accent); outline-offset: 3px; }
+.disclosure { color: var(--muted); flex-shrink: 0; font-size: 11px; }
+.card-head:hover .disclosure { color: var(--accent); }
+.card-title { flex: 1 1 auto; min-width: 0; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-title--fallback { font-weight: 400; color: var(--muted); }
-.lineage { color: var(--muted); font-size: 11px; white-space: nowrap; flex-shrink: 0; }
+.lineage { color: var(--muted); font-size: 11px; white-space: nowrap; flex-shrink: 0; margin-left: auto; }
 
 .badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .badge {
@@ -175,10 +203,80 @@ main { flex: 1; padding: 16px; }
 }
 .action--empty { color: var(--muted); }
 
+/* ---- delegated activity (RFC 0004/0005) ----
+   The terminal has to truncate these rows to fit a card's text width; here they
+   wrap, so no row ever loses a segment. Indent mirrors the sub-row indent
+   (workflow agents sit one level under their ⧉ headline). */
+.card-activity {
+  display: flex; flex-direction: column; gap: 2px;
+  border-top: 1px dashed var(--border); padding-top: 8px;
+  font-size: 11.5px;
+}
+.arow {
+  --indent: 0;
+  display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+  padding-left: calc(var(--indent) * 14px);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+/* dim = the terminal's Border color: aggregates, phase lines, "+N more" and
+   workflow-agent rows, i.e. context around the readings rather than readings. */
+.arow--dim { color: color-mix(in srgb, var(--muted) 65%, transparent); }
+.arow-text { min-width: 0; }
+
+/* Subagent state chips. There is deliberately NO chip for the empty state:
+   "nothing on disk said either way" must render as neither running nor done. */
+.sb { flex-shrink: 0; font-size: 11px; }
+.sb--running { color: var(--good); }
+.sb--done { color: var(--muted); }
+/* interrupted is warn, never good: finished WITHOUT a result. It gets a mark of
+   its own precisely because it is neither done nor running, and nothing about it
+   may read as live work — which is why it never lights the ring below. */
+.sb--interrupted { color: var(--warn); }
+
+/* ---- live-workflow signal ----
+   The CSS equivalent of the TUI's gradient border, under the SAME rule: app.js
+   adds .card--live only when a workflow agent's own journal reports it started
+   and not yet finished (hasRunningWorkflowAgent). It is a READING, not chrome —
+   it goes dark by itself the moment the last running agent stops, and a settled
+   or interrupted workflow never lights it.
+
+   Drawn as a masked conic-gradient ring outside the card's own border, so the
+   per-tool border color it sits next to is not overwritten. @property is what
+   makes the angle animatable; without it the ring is a static purple halo,
+   which still says "live" honestly — it just doesn't rotate. */
+@property --live-ang {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+.card--live::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: calc(var(--radius) + 3px);
+  padding: 2px;
+  background: conic-gradient(from var(--live-ang),
+    var(--live-1), var(--live-2), var(--live-3), var(--live-4), var(--live-1));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: live-spin 3.2s linear infinite;
+  pointer-events: none;
+}
+@keyframes live-spin { to { --live-ang: 360deg; } }
+@media (prefers-reduced-motion: reduce) {
+  .card--live::after { animation: none; }
+}
+
 .metric { display: flex; align-items: center; gap: 8px; }
 .metric-label { color: var(--muted); font-size: 11px; width: 58px; flex-shrink: 0; }
 .metric-body { flex: 1; min-width: 0; }
 .metric-val { font-size: 12px; white-space: nowrap; }
+/* The Σ-tree fallback: dim, because it is a different number about different
+   work than this session's own tokens, and the two must never read as one. */
+.metric-val--dim { color: var(--muted); }
 .metric-spark { flex-shrink: 0; }
 
 .meter {
@@ -230,6 +328,9 @@ main { flex: 1; padding: 16px; }
 .sys-label { color: var(--muted); font-size: 11px; }
 .sys-val { font-size: 12px; }
 .sys-stamp { margin-left: auto; color: var(--muted); }
+/* A dropped stream doesn't clear the board — the last real tick is still the
+   last real tick — so the timestamp says so instead of pretending it's now. */
+.sys-val--stale { color: var(--warn); text-decoration: line-through; }
 .sysfooter .meter { width: 160px; }
 
 @media (max-width: 560px) {

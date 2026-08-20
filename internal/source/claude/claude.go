@@ -45,11 +45,20 @@ type Adapter struct {
 	configDir  string
 	procs      *procstat.Cache
 	transcript *transcriptTracker
+	// activity tail-follows the delegated-work tree (RFC 0004) across ticks,
+	// so a workflow's agent transcripts are parsed incrementally instead of
+	// re-read whole every 2s. See activity.go.
+	activity *activityTracker
 }
 
 func New() *Adapter {
 	home, _ := os.UserHomeDir()
-	return &Adapter{configDir: resolveConfigDir(home), procs: procstat.NewCache(), transcript: newTranscriptTracker()}
+	return &Adapter{
+		configDir:  resolveConfigDir(home),
+		procs:      procstat.NewCache(),
+		transcript: newTranscriptTracker(),
+		activity:   newActivityTracker(),
+	}
 }
 
 // resolveConfigDir finds Claude Code's actual runtime data directory.
@@ -87,6 +96,9 @@ func (a *Adapter) Detect(ctx context.Context) bool {
 
 // sessionFile mirrors the fields aitop actually uses from
 // ~/.claude/sessions/<pid>.json — confirmed on-disk shape, not a guess.
+// Every key here is a real key Claude Code writes; keys it may omit simply
+// unmarshal to their zero value, which the adapter passes through as
+// "unreported" rather than filling in.
 type sessionFile struct {
 	PID       int    `json:"pid"`
 	SessionID string `json:"sessionId"`
@@ -94,6 +106,25 @@ type sessionFile struct {
 	Status    string `json:"status"`
 	Kind      string `json:"kind"`      // Claude Code's own tag: "bg" | "interactive"
 	UpdatedAt int64  `json:"updatedAt"` // unix ms
+	// Name is the harness-assigned session name; NameSource says whether
+	// it was derived by the harness ("derived") or chosen. Name is the
+	// only label a freshly-parked bg session has, since its transcript is
+	// still empty.
+	Name       string `json:"name"`
+	NameSource string `json:"nameSource"`
+	// JobID / ParkedJobID are the two halves of Claude Code's own,
+	// file-backed link between an interactive session and the background
+	// job it parked: the bg session carries jobId, the interactive one
+	// carries parkedJobId with the same value.
+	JobID       string `json:"jobId"`
+	ParkedJobID string `json:"parkedJobId"`
+	// Agent is the harness's `agent` tag on sessions spawned via /agents.
+	Agent string `json:"agent"`
+	// Entrypoint is how the session was launched ("cli"); Version is the
+	// Claude Code version that wrote this file; StartedAt is unix ms.
+	Entrypoint string `json:"entrypoint"`
+	Version    string `json:"version"`
+	StartedAt  int64  `json:"startedAt"` // unix ms
 }
 
 func (a *Adapter) Sessions(ctx context.Context) ([]domain.SessionInfo, error) {
@@ -102,8 +133,19 @@ func (a *Adapter) Sessions(ctx context.Context) ([]domain.SessionInfo, error) {
 		return nil, nil // Detect() already gated existence; a race here is not an error
 	}
 
+	a.activity.beginPass()
+	defer a.activity.endPass()
+
 	var out []domain.SessionInfo
 	for _, e := range entries {
+		// The collector gives every adapter a 500ms budget and then waits on
+		// all of them; a slice of that budget spent per session adds up on a
+		// machine with many of them. Honor the deadline INSIDE the loop, so a
+		// cancelled tick returns the sessions read so far instead of holding
+		// the whole snapshot (and every other adapter) hostage.
+		if err := ctxErr(ctx); err != nil {
+			break
+		}
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
@@ -120,21 +162,108 @@ func (a *Adapter) Sessions(ctx context.Context) ([]domain.SessionInfo, error) {
 			ID:        sf.SessionID,
 			PID:       sf.PID,
 			Alive:     sf.PID != 0 && processAlive(sf.PID),
-			CWD:       sf.CWD,
-			Kind:      sf.Kind, // verbatim passthrough; empty if the file omits it
+			CWD:       sanitizeText(sf.CWD),
+			Kind:      sanitizeText(sf.Kind), // verbatim passthrough; empty if the file omits it
 			Status:    normalizeStatus(sf.Status),
 			UpdatedAt: msToTime(sf.UpdatedAt),
+			// Same verbatim-passthrough contract as Kind above: each of
+			// these is either a key Claude Code actually wrote, or the
+			// zero value meaning "the file omits it". Nothing here is
+			// derived, defaulted or cross-filled from another key.
+			// Sanitized, not rewritten: these are display strings read off
+			// disk, and a control byte in one of them reaches the watching
+			// terminal verbatim (see sanitizeText). Note sf.CWD, not si.CWD,
+			// is what every path in this package is derived from — the
+			// sanitized copy is for the screen only, and a cwd that needed
+			// sanitizing is one safePathSegment refuses anyway.
+			Name:        sanitizeText(sf.Name),
+			NameSource:  sanitizeText(sf.NameSource),
+			JobID:       sf.JobID,
+			ParkedJobID: sf.ParkedJobID,
+			AgentType:   sanitizeText(sf.Agent),
+			Entrypoint:  sanitizeText(sf.Entrypoint),
+			Version:     sanitizeText(sf.Version),
+			StartedAt:   msToTime(sf.StartedAt),
 		}
+		// Title precedence, deliberately unchanged for existing readers:
+		// the transcript's own ai-title still wins whenever it exists, and
+		// the session file's Name is exposed SEPARATELY (never copied into
+		// Title) rather than competing with it. Presentation picks the
+		// fallback — a session whose transcript is empty (the just-parked
+		// bg case) has no ai-title at all, so the UI should fall back to
+		// Name, taking NameSource into account since a "derived" name is a
+		// harness label, not a chosen title.
 		if usage, ok := a.transcript.usageFor(a.configDir, sf.CWD, sf.SessionID); ok {
 			si.LastAction = usage.LastAction
 			si.Title = usage.Title
 			si.Model = friendlyModelName(usage.Model)
 			si.TokensIn, si.TokensOut, si.ContextUsedPct, _ = deriveTokenFields(usage)
 		}
+		si.Subagents, si.Workflows = a.activityFor(ctx, sf.CWD, sf.SessionID, si.Alive)
 		out = append(out, si)
 	}
 	resolveParentPIDs(ctx, out)
 	return out, nil
+}
+
+// activityFor reads the delegated-work tree hanging under one session (RFC
+// 0004): its Task subagents and its multi-agent workflows. Both readers own
+// their own honesty rules; this is only the cost gate in front of them.
+//
+// Cost matters: this runs once per session on every adapter tick, and the
+// overwhelmingly common case is a session that delegated nothing at all. So
+// the gate is a SINGLE Stat of the session's own subtree root,
+// projects/<encoded-cwd>/<sessionId>/ — a directory Claude Code only creates
+// once there is something under it (a plain session is just a sibling
+// <sessionId>.jsonl FILE). One failing syscall and we are done: no listing of
+// projects/, no per-session directory scan.
+//
+// The deliberate trade-off: both readers locate the session's activity subtree
+// through the direct "/"->"-" encoding of its own cwd and nothing else — there
+// is no projects/-listing fallback anywhere on this path. Such a fallback would
+// cost a full ReadDir plus one Stat per project dir, per session, per tick (the
+// exact cost this gate exists to avoid), and it would let the two readers
+// disagree about the same session's identity. When the direct encoding misses,
+// the honest result is no subagent/workflow data at all, which renders "—" —
+// never a guessed tree.
+//
+// The one lookup that legitimately reaches outside the session's own encoded
+// cwd is the workflow SCRIPT (wfApplyScripts), because the harness genuinely
+// writes it under a different project dir when the session changed directory.
+// That widening is still not a scan: the extra dirs are derived from cwd values
+// read out of the session's own transcript, capped, cached once resolved, and
+// bounded on failure too (a set of ids a full sweep already missed is not swept
+// again until the set itself changes).
+//
+// The transcript those cwds are read from is located by the transcript
+// tracker, NOT by re-deriving the direct encoding here. They differ more often
+// than one would like — on this machine one live session's transcript is not
+// under its own encoded cwd at all — and re-deriving it would have quietly
+// switched the widening off for exactly the sessions that need it most.
+//
+// alive is the session's own process liveness, passed down so a workflow
+// journal left mid-flight by a killed session can't keep claiming an agent is
+// running (see wfReadAgents).
+func (a *Adapter) activityFor(ctx context.Context, cwd, sessionID string, alive bool) ([]domain.SubagentInfo, []domain.WorkflowInfo) {
+	root, ok := sessionSubtree(a.configDir, cwd, sessionID)
+	if !ok {
+		return nil, nil
+	}
+	if _, err := reader.Stat(root); err != nil {
+		return nil, nil
+	}
+	transcriptPath := a.transcript.resolvePath(a.configDir, cwd, sessionID)
+	return a.activity.subagentsFor(a.configDir, cwd, sessionID),
+		a.activity.readWorkflows(ctx, a.configDir, cwd, sessionID, transcriptPath, alive)
+}
+
+// ctxErr is context.Context.Err() tolerant of a nil ctx (the Source interface
+// always passes one; tests and --once callers sometimes don't).
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
 }
 
 // maxParentWalkHops bounds the PPID walk so a pathological / cyclic process
@@ -244,7 +373,10 @@ func matchesAny(s string, patterns []string) bool {
 	return false
 }
 
-func processAlive(pid int) bool {
+// processAlive is a package-level var for the same reason ppidOf is: tests
+// must be able to state a session's liveness instead of depending on whatever
+// PIDs happen to exist on the machine running them.
+var processAlive = func(pid int) bool {
 	ok, err := gproc.PidExists(int32(pid))
 	return err == nil && ok
 }

@@ -48,7 +48,7 @@ func TestSessions_ParsesKind(t *testing.T) {
 			// Neutralize the trailing walk: no live gopsutil, walk ends immediately.
 			withFakePpid(t, map[int]int{})
 
-			a := &Adapter{configDir: configDir, transcript: newTranscriptTracker()}
+			a := &Adapter{configDir: configDir, transcript: newTranscriptTracker(), activity: newActivityTracker()}
 			sessions, err := a.Sessions(context.Background())
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)

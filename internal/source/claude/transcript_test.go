@@ -192,7 +192,7 @@ func TestSessions_PerSessionTokensDontMixAcrossSessions(t *testing.T) {
 	// so it never touches live gopsutil (golden invariant 3).
 	withFakePpid(t, map[int]int{})
 
-	a := &Adapter{configDir: configDir, transcript: newTranscriptTracker()}
+	a := &Adapter{configDir: configDir, transcript: newTranscriptTracker(), activity: newActivityTracker()}
 	sessions, err := a.Sessions(nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
