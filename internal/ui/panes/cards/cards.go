@@ -94,44 +94,65 @@ const (
 )
 
 // Card is one agent/session, denormalized for rendering.
+//
+// The JSON tags are a PUBLIC CONTRACT: internal/webserver serves this exact
+// struct to the browser view, so the web UI paints the very cards the TUI
+// renders instead of re-joining the snapshot itself (that duplicate join is
+// what let the two surfaces drift). Two rules govern them, and they are the
+// honesty invariant (#2) expressed in JSON:
+//
+//   - A field whose zero value means "no reading" carries omitempty: an
+//     absent key is the "—" the renderer must show. AgeSec, PID, TreeSource,
+//     every string, StartedAt (omitzero, as in domain) are of this kind.
+//   - A field whose zero value is a REAL reading does NOT carry omitempty,
+//     because dropping it would be indistinguishable from "unread". ProcCount
+//     and ProcCPUSum are of this kind (a session really can own zero extra
+//     processes and zero summed CPU), as is Depth (0 is "root", not "unknown").
+//     So are the gates themselves — HasTokens, HasCost, HasContext,
+//     HasTreeBurn: for the values they guard it is the GATE, not the value,
+//     that a renderer must branch on, and a gated value with its gate off
+//     means nothing at all and must never be painted.
 type Card struct {
-	Tool      string
-	SessionID string
-	PID       int
-	Status    string // "busy" | "idle" | "unknown" (raw session status)
-	Alive     bool
-	CWD       string
-	Branch    string
-	Dirty     bool
-	Model     string
+	Tool      string `json:"tool"`
+	SessionID string `json:"session_id"`
+	PID       int    `json:"pid,omitempty"`
+	Status    string `json:"status"` // "busy" | "idle" | "unknown" (raw session status)
+	Alive     bool   `json:"alive"`
+	CWD       string `json:"cwd,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Dirty     bool   `json:"dirty,omitempty"`
+	Model     string `json:"model,omitempty"`
 	// Title is the card's header label and TitleSource says where it came
 	// from. Precedence: the transcript's own title wins; a session whose
 	// transcript is empty (the just-parked bg case, which used to render a
 	// mute card) falls back to the session file's Name; with neither, both
 	// stay "" and render.go computes its own placeholder from the CWD.
 	// Name/NameSource are also exposed raw below, so nothing is lost.
-	Title       string
-	TitleSource string
-	LastAction  string  // e.g. "🔧 Bash: go test ./..." — "" when unavailable
-	AgeSec      float64 // seconds since last activity
+	Title       string `json:"title,omitempty"`
+	TitleSource string `json:"title_source,omitempty"`
+	LastAction  string `json:"last_action,omitempty"` // e.g. "🔧 Bash: go test ./..." — "" when unavailable
+	// AgeSec is seconds since last activity, and it is absent (not 0) when
+	// the session reported no UpdatedAt at all — the same distinction
+	// AgeString makes when it renders sec <= 0 as a dash.
+	AgeSec float64 `json:"age_sec,omitempty"`
 
 	// Session-file identity, verbatim from the adapter (RFC 0004 Layer 0).
 	// Every one of these is either a key the tool actually wrote or the
 	// zero value meaning "not reported" — none is derived here.
-	Name        string
-	NameSource  string // e.g. "derived" — a harness label, not a chosen title
-	JobID       string // the background job this session IS
-	ParkedJobID string // the background job this session PARKED
-	AgentType   string
-	Entrypoint  string
-	Version     string
-	StartedAt   time.Time
+	Name        string    `json:"name,omitempty"`
+	NameSource  string    `json:"name_source,omitempty"`   // e.g. "derived" — a harness label, not a chosen title
+	JobID       string    `json:"job_id,omitempty"`        // the background job this session IS
+	ParkedJobID string    `json:"parked_job_id,omitempty"` // the background job this session PARKED
+	AgentType   string    `json:"agent_type,omitempty"`
+	Entrypoint  string    `json:"entrypoint,omitempty"`
+	Version     string    `json:"version,omitempty"`
+	StartedAt   time.Time `json:"started_at,omitzero"`
 
 	// Delegated activity (RFC 0004): the Task subagents and multi-agent
 	// workflows running under this session, exactly as the adapter read
 	// them off disk. Empty means "nothing on disk said otherwise".
-	Subagents []domain.SubagentInfo
-	Workflows []domain.WorkflowInfo
+	Subagents []domain.SubagentInfo `json:"subagents,omitempty"`
+	Workflows []domain.WorkflowInfo `json:"workflows,omitempty"`
 
 	// Aggregated BURN of the delegated tree above: the sum of the tree's
 	// per-agent BurnIn/BurnOut, which are the only per-agent figures that may
@@ -145,13 +166,19 @@ type Card struct {
 	// which session it hangs under, TreeAgents how many agents were summed,
 	// and TreeBurnPartial that at least one of them contributed a floor
 	// rather than a total (the UI then shows "≥").
-	HasTreeBurn     bool
-	TreeBurnIn      int64
-	TreeBurnOut     int64
-	TreeBurnPartial bool
-	TreeAgents      int
-	TreeSource      string
-	TreeSessionID   string
+	//
+	// TreeSource is the gate: "" means there is no tree to speak of and every
+	// number below is meaningless. TreeBurnIn/TreeBurnOut/TreeAgents are
+	// therefore serialized even at zero — with the gate on, a zero is a real
+	// reading (an agent that produced no output yet), which omitempty would
+	// turn into a phantom "unread".
+	HasTreeBurn     bool   `json:"has_tree_burn"`
+	TreeBurnIn      int64  `json:"tree_burn_in"`
+	TreeBurnOut     int64  `json:"tree_burn_out"`
+	TreeBurnPartial bool   `json:"tree_burn_partial"`
+	TreeAgents      int    `json:"tree_agents"`
+	TreeSource      string `json:"tree_source,omitempty"`
+	TreeSessionID   string `json:"tree_session_id,omitempty"`
 
 	// Session lineage (RFC 0003 + RFC 0004). Kind is the tool's own session
 	// kind ("bg" | "interactive"), empty when the tool has no such concept —
@@ -166,28 +193,43 @@ type Card struct {
 	// There is exactly ONE hierarchy here, not two: the job link and the
 	// PPID walk both write this same ParentPID, with the job link winning
 	// (see applyJobLineage).
-	Kind         string
-	ParentPID    int
-	ParentSource string
-	ParentLabel  string
-	Depth        int
+	Kind         string `json:"kind,omitempty"`
+	ParentPID    int    `json:"parent_pid,omitempty"`
+	ParentSource string `json:"parent_source,omitempty"`
+	ParentLabel  string `json:"parent_label,omitempty"`
+	// Depth 0 is a real reading ("this card is a root"), so it is always
+	// serialized. A flat renderer (the GRID layout's equivalent) may ignore
+	// it; it must not read an absent key as anything.
+	Depth int `json:"depth"`
 
-	HasContext bool
-	ContextPct float64
+	HasContext bool    `json:"has_context"`
+	ContextPct float64 `json:"context_pct"`
 
-	HasTokens bool
-	TokensIn  int64
-	TokensOut int64
+	// HasTokens is the gate; TokensIn/TokensOut are serialized at zero
+	// because with the gate on one of them legitimately IS zero (a session
+	// that has read input but emitted no output yet).
+	HasTokens bool  `json:"has_tokens"`
+	TokensIn  int64 `json:"tokens_in"`
+	TokensOut int64 `json:"tokens_out"`
 
-	HasCost      bool
-	CostTodayUSD float64
-	CostMonthUSD float64
+	// HasCost is the gate, and here zero is the most common REAL reading of
+	// all: a tool whose cost-day file simply records no spend today. Dropping
+	// it would render "—" over a confirmed $0.00.
+	HasCost      bool    `json:"has_cost"`
+	CostTodayUSD float64 `json:"cost_today_usd"`
+	CostMonthUSD float64 `json:"cost_month_usd"`
 
-	LimitFiveHour *float64
-	LimitWeekly   *float64
+	// Pointers: nil (absent) means the tool reported no limit at all, while a
+	// present 0 means a real, fully-consumed-or-untouched reading. omitempty
+	// on a pointer drops only the nil, which is exactly the wanted split.
+	LimitFiveHour *float64 `json:"limit_five_hour,omitempty"`
+	LimitWeekly   *float64 `json:"limit_weekly,omitempty"`
 
-	ProcCount  int
-	ProcCPUSum float64
+	// ProcCount 0 means no process was attributed to this card, and it gates
+	// ProcCPUSum — which stays unconditional because a counted process
+	// sitting at 0% CPU is a real reading, not a missing one.
+	ProcCount  int     `json:"proc_count"`
+	ProcCPUSum float64 `json:"proc_cpu_sum"`
 }
 
 // BuildCards joins Sessions/Processes/Usage into cards, applying an

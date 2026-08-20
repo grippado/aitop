@@ -21,8 +21,11 @@
       </label>
       <label class="ctl">
         sort
+        <!-- Values are the server's own SortColumn.String() vocabulary: sort is
+             a query parameter, not a client-side transform (NestByParent needs
+             parent-before-child, so the client must never reorder cards). -->
         <select id="sort-col">
-          <option value="context">context %</option>
+          <option value="ctx">context %</option>
           <option value="tokens">tokens</option>
           <option value="age">age</option>
           <option value="tool">tool</option>

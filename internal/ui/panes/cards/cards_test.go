@@ -1,6 +1,7 @@
 package cards
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/grippado/aitop/internal/domain"
@@ -406,5 +407,73 @@ func TestBuildCards_EmptyIDsNeverDedupAgainstEachOther(t *testing.T) {
 	cs := BuildCards(snap, "")
 	if len(cs) != 2 {
 		t.Fatalf("expected both empty-ID sessions to keep their own cards, got %d: %+v", len(cs), cs)
+	}
+}
+
+// TestCardJSONContract pins the Card struct's JSON tags, which internal/webserver
+// serves straight to the browser and the frontend codes against. Two rules, and
+// they are the honesty invariant expressed in JSON:
+//
+//   - a field whose zero means "nothing was read" must be ABSENT, so the
+//     renderer paints "—";
+//   - a field whose zero is a REAL reading must be PRESENT at zero, so the
+//     renderer paints the zero — including every gate, since a gated value with
+//     its gate off must never be painted at all.
+//
+// This test lives here, next to the struct, so the contract can't be broken by
+// an edit that never runs the webserver's tests.
+func TestCardJSONContract(t *testing.T) {
+	keys := func(c Card) map[string]bool {
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		out := map[string]bool{}
+		for k := range m {
+			out[k] = true
+		}
+		return out
+	}
+
+	// A card with nothing read: only the always-present keys may show up.
+	bare := keys(Card{})
+	alwaysPresent := []string{
+		"tool", "session_id", "status", "alive", "depth",
+		"has_context", "context_pct",
+		"has_tokens", "tokens_in", "tokens_out",
+		"has_cost", "cost_today_usd", "cost_month_usd",
+		"has_tree_burn", "tree_burn_in", "tree_burn_out", "tree_burn_partial", "tree_agents",
+		"proc_count", "proc_cpu_sum",
+	}
+	for _, k := range alwaysPresent {
+		if !bare[k] {
+			t.Errorf("key %q must always be serialized (its zero is a real reading)", k)
+		}
+	}
+	if len(bare) != len(alwaysPresent) {
+		t.Errorf("empty card serialized %d keys, want exactly the %d always-present ones: %v",
+			len(bare), len(alwaysPresent), bare)
+	}
+	for _, k := range []string{
+		"pid", "cwd", "branch", "dirty", "model", "title", "title_source", "last_action",
+		"age_sec", "name", "name_source", "job_id", "parked_job_id", "agent_type",
+		"entrypoint", "version", "started_at", "subagents", "workflows",
+		"tree_source", "tree_session_id", "kind", "parent_pid", "parent_source",
+		"parent_label", "limit_five_hour", "limit_weekly",
+	} {
+		if bare[k] {
+			t.Errorf("key %q must be absent when unread, not zero", k)
+		}
+	}
+
+	// A limit that really reads zero is a pointer to zero, and it must survive:
+	// nil ("no limit reported") and 0 ("a real zero") cannot collapse.
+	zero := 0.0
+	if !keys(Card{LimitWeekly: &zero})["limit_weekly"] {
+		t.Error("a real zero rate-limit reading was dropped")
 	}
 }
